@@ -17,6 +17,7 @@ Reference: Gurtovenko & Vattulainen, J. Chem. Phys. 130, 215107 (2009).
 
 import argparse
 import sys
+import time
 import warnings
 import numpy as np
 import MDAnalysis as mda
@@ -28,6 +29,99 @@ NM_TO_M = 1e-9
 
 # Conversion factor: e/nm^3 -> C/m^3
 CHARGE_DENSITY_TO_SI = ELEMENTARY_CHARGE / (NM_TO_M ** 3)
+
+
+def _triclinic_box_volume_A3(dimensions):
+    """Exact unit-cell volume in A^3 from MDAnalysis dimensions [a,b,c,al,be,ga]."""
+    a, b, c = float(dimensions[0]), float(dimensions[1]), float(dimensions[2])
+    if len(dimensions) < 6 or dimensions[3] <= 0:
+        return a * b * c
+    al, be, ga = float(dimensions[3]), float(dimensions[4]), float(dimensions[5])
+    if abs(al - 90.0) < 1e-3 and abs(be - 90.0) < 1e-3 and abs(ga - 90.0) < 1e-3:
+        return a * b * c
+    ca = 0.0 if abs(al - 90.0) < 1e-3 else np.cos(np.deg2rad(al))
+    cb = 0.0 if abs(be - 90.0) < 1e-3 else np.cos(np.deg2rad(be))
+    cg = 0.0 if abs(ga - 90.0) < 1e-3 else np.cos(np.deg2rad(ga))
+    vol_sq = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+    return a * b * c * float(np.sqrt(max(vol_sq, 1e-12)))
+
+
+def _circular_com_1d(atom_group, ax_idx, box_length):
+    """Mass-weighted circular center of mass along a periodic axis (in A).
+
+    Avoids artificial jumps when a membrane or solute drifts across the
+    periodic box boundary (0 / box_length). Falls back to uniform weights
+    if topology masses are unavailable.
+    """
+    coords = atom_group.positions[:, ax_idx]
+    try:
+        weights = atom_group.masses
+        if weights is None or np.sum(weights) <= 0.0:
+            weights = np.ones(len(coords), dtype=np.float64)
+    except Exception:
+        weights = np.ones(len(coords), dtype=np.float64)
+    theta = 2.0 * np.pi * (coords % box_length) / box_length
+    c_val = float(np.sum(weights * np.cos(theta)))
+    s_val = float(np.sum(weights * np.sin(theta)))
+    if abs(c_val) < 1e-12 and abs(s_val) < 1e-12:
+        return float(np.average(coords % box_length, weights=weights))
+    ang = np.arctan2(s_val, c_val) % (2.0 * np.pi)
+    return float(ang / (2.0 * np.pi) * box_length)
+
+
+def _cic_1d_prep(positions, box_length, n_slices):
+    """Precompute periodic Cloud-In-Cell (CIC) 1D linear assignment indices & weights.
+
+    Distributes each atom linearly between the two nearest bin centers
+    (k + 0.5) * dz under periodic wrapping. Conserves both total charge (0th
+    moment) and dipole moment (1st moment) exactly at any slice width dz,
+    eliminating coarse-grid monopole bias on centered asymmetric proteins/bilayers.
+    """
+    u = positions / (box_length / n_slices) - 0.5
+    k0 = np.floor(u).astype(np.int64)
+    f = u - k0
+    i0 = k0 % n_slices
+    i1 = (k0 + 1) % n_slices
+    return i0, i1, 1.0 - f, f
+
+
+def _cic_1d_bin(i0, i1, w0, w1, values, n_slices):
+    return (
+        np.bincount(i0, weights=values * w0, minlength=n_slices)
+        + np.bincount(i1, weights=values * w1, minlength=n_slices)
+    )
+
+
+def _cic_2d_prep(pos1, pos2, box1, box2, n1, n2):
+    """Precompute periodic 2D bilinear Cloud-In-Cell (CIC) indices & weights."""
+    u1 = pos1 / (box1 / n1) - 0.5
+    u2 = pos2 / (box2 / n2) - 0.5
+    k1 = np.floor(u1).astype(np.int64)
+    k2 = np.floor(u2).astype(np.int64)
+    f1 = u1 - k1
+    f2 = u2 - k2
+    i1a = k1 % n1
+    i1b = (k1 + 1) % n1
+    i2a = k2 % n2
+    i2b = (k2 + 1) % n2
+    idx00 = i1a * n2 + i2a
+    idx01 = i1a * n2 + i2b
+    idx10 = i1b * n2 + i2a
+    idx11 = i1b * n2 + i2b
+    w00 = (1.0 - f1) * (1.0 - f2)
+    w01 = (1.0 - f1) * f2
+    w10 = f1 * (1.0 - f2)
+    w11 = f1 * f2
+    return (idx00, idx01, idx10, idx11), (w00, w01, w10, w11)
+
+
+def _cic_2d_bin(idxs, ws, values, n1, n2):
+    n_tot = n1 * n2
+    out = np.bincount(idxs[0], weights=values * ws[0], minlength=n_tot)
+    out += np.bincount(idxs[1], weights=values * ws[1], minlength=n_tot)
+    out += np.bincount(idxs[2], weights=values * ws[2], minlength=n_tot)
+    out += np.bincount(idxs[3], weights=values * ws[3], minlength=n_tot)
+    return out.reshape(n1, n2)
 
 
 def parse_ndx(filename):
@@ -377,7 +471,7 @@ def compute_potential_2d(tpr_file, traj_file, plane="XZ",
                          output_charge="charge_2d.dat",
                          output_total="potential_total_2d.dat",
                          n_slices=None, begin=None, end=None, dt=None,
-                         center=False, group=None, center_group=None,
+                         stride=1, center=False, group=None, center_group=None,
                          ndx_file=None, efield=None, xvg_format="xmgrace"):
     """
     Compute 2D electrostatic potential map from MD trajectory.
@@ -445,7 +539,7 @@ def compute_potential_2d(tpr_file, traj_file, plane="XZ",
     if not hasattr(u.atoms, "charges"):
         raise RuntimeError(
             "No charges found in the topology file. "
-            "Ensure you are using a .tpr file that contains charge information."
+            "Ensure you are using a .tpr or .psf file that contains charge information."
         )
 
     # --- Group selection ---
@@ -472,28 +566,49 @@ def compute_potential_2d(tpr_file, traj_file, plane="XZ",
             center_atoms = u.select_atoms(center_group)
 
     print(f"Selected {len(atoms)} atoms for analysis.")
+    if len(atoms) == 0:
+        raise RuntimeError(f"Atom selection '{group}' matched 0 atoms.")
     if center:
         print(f"Centering group: {len(center_atoms)} atoms.")
+        if len(center_atoms) == 0:
+            raise RuntimeError(f"Centering selection '{center_group}' matched 0 atoms.")
 
     charges = atoms.charges
 
     # Estimate grid size
     u.trajectory[0]
-    box = u.dimensions[:3]
+    dims0 = u.dimensions
+    box = dims0[:3]
     box1_nm = box[ax1_idx] / 10.0
     box2_nm = box[ax2_idx] / 10.0
+
+    if len(dims0) >= 6 and any(abs(float(a) - 90.0) > 0.1 for a in dims0[3:6] if a > 0):
+        warnings.warn(
+            f"Non-orthorhombic unit cell detected (angles={dims0[3:6]}). "
+            "2D Cartesian binning uses exact triclinic bin volume V_box/(n1*n2), "
+            "but periodic wrapping along sheared in-plane axes is approximate.",
+            RuntimeWarning,
+        )
 
     if n_slices is None:
         n1 = estimate_n_bins_2d(box1_nm, len(atoms))
         n2 = estimate_n_bins_2d(box2_nm, len(atoms))
         print(f"Auto-selected {n1} x {n2} bins "
               f"(box: {box1_nm:.2f} x {box2_nm:.2f} nm).")
+    elif isinstance(n_slices, (tuple, list)):
+        if len(n_slices) == 1:
+            n1 = n2 = int(n_slices[0])
+        elif len(n_slices) == 2:
+            n1, n2 = int(n_slices[0]), int(n_slices[1])
+        else:
+            raise ValueError(f"-sl expects 1 or 2 integers in 2D mode, got {n_slices}.")
+        print(f"Using {n1} x {n2} bins.")
     else:
-        n1 = n_slices
-        n2 = n_slices
+        n1 = int(n_slices)
+        n2 = int(n_slices)
         print(f"Using {n1} x {n2} bins.")
 
-    print(f"Integration method: 2D Fourier")
+    print("Integration method: 2D Fourier + CIC binning")
 
     if efield is not None:
         e1 = efield[ax1_idx]
@@ -506,15 +621,16 @@ def compute_potential_2d(tpr_file, traj_file, plane="XZ",
             print(f"  Note: E_{avg_ax_name} = {e_avg} V/nm component is along "
                   f"the averaging axis and does not appear in the 2D map.")
 
-    # Accumulate charge density over frames
+    # Accumulate charge density over frames (in e/nm^3)
     charge_density_sum = np.zeros((n1, n2), dtype=np.float64)
     n_frames = 0
     box1_sum = 0.0
     box2_sum = 0.0
-    box_avg_sum = 0.0
+    stride = max(1, int(stride))
+    t_start = time.time()
 
     print("Processing trajectory...")
-    for ts in u.trajectory:
+    for ts in u.trajectory[::stride]:
         t = ts.time
         if begin is not None and t < begin:
             continue
@@ -527,55 +643,42 @@ def compute_potential_2d(tpr_file, traj_file, plane="XZ",
         box = ts.dimensions[:3]
         box1 = box[ax1_idx]
         box2 = box[ax2_idx]
-        box_avg = box[avg_ax_idx]
 
         pos1 = atoms.positions[:, ax1_idx]
         pos2 = atoms.positions[:, ax2_idx]
 
         if center:
-            com = center_atoms.center_of_mass()
-            pos1 = pos1 - com[ax1_idx] + box1 / 2.0
-            pos2 = pos2 - com[ax2_idx] + box2 / 2.0
+            com1 = _circular_com_1d(center_atoms, ax1_idx, box1)
+            com2 = _circular_com_1d(center_atoms, ax2_idx, box2)
+            pos1 = pos1 - com1 + box1 / 2.0
+            pos2 = pos2 - com2 + box2 / 2.0
 
         pos1 = pos1 % box1
         pos2 = pos2 % box2
 
-        d1 = box1 / n1
-        d2 = box2 / n2
-        idx1 = np.floor(pos1 / d1).astype(int)
-        idx2 = np.floor(pos2 / d2).astype(int)
-        idx1 = np.clip(idx1, 0, n1 - 1)
-        idx2 = np.clip(idx2, 0, n2 - 1)
+        # Periodic bilinear Cloud-In-Cell (CIC) assignment conserves exact dipoles at any grid spacing
+        cic_idxs, cic_ws = _cic_2d_prep(pos1, pos2, box1, box2, n1, n2)
 
-        # Bin volume: d1 * d2 * box_avg (full extent of averaging axis)
-        bin_volume = d1 * d2 * box_avg
-
-        frame_charge = np.zeros((n1, n2), dtype=np.float64)
-        linear_idx = idx1 * n2 + idx2
-        np.add.at(frame_charge.ravel(), linear_idx, charges)
-
-        charge_density_sum += frame_charge / bin_volume
+        # Exact bin volume in nm^3 (handles both orthorhombic and triclinic boxes)
+        bin_vol_nm3 = _triclinic_box_volume_A3(ts.dimensions) * 1e-3 / (n1 * n2)
+        charge_density_sum += _cic_2d_bin(cic_idxs, cic_ws, charges, n1, n2) / bin_vol_nm3
 
         box1_sum += box1
         box2_sum += box2
-        box_avg_sum += box_avg
         n_frames += 1
 
     if n_frames == 0:
-        raise RuntimeError("No frames were processed. Check -b/-e/-dt options.")
+        raise RuntimeError("No frames were processed. Check -b/-e/-dt/-stride options.")
 
-    print(f"Processed {n_frames} frames.")
+    print(f"Processed {n_frames} frames in {time.time() - t_start:.2f} s.")
 
-    charge_density = charge_density_sum / n_frames
+    charge_density_e_nm3 = charge_density_sum / n_frames
+    charge_density_SI = charge_density_e_nm3 * CHARGE_DENSITY_TO_SI
 
     avg_box1 = box1_sum / n_frames
     avg_box2 = box2_sum / n_frames
     avg_box1_nm = avg_box1 / 10.0
     avg_box2_nm = avg_box2 / 10.0
-
-    # Convert: charge_density is in e/A^3, convert to e/nm^3 then to C/m^3
-    charge_density_e_nm3 = charge_density * 1e3  # e/A^3 -> e/nm^3
-    charge_density_SI = charge_density_e_nm3 * CHARGE_DENSITY_TO_SI
 
     d1_nm = avg_box1_nm / n1
     d2_nm = avg_box2_nm / n2
@@ -649,7 +752,7 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
                       output_charge="charge.xvg", output_field="field.xvg",
                       output_total="potential_total.xvg",
                       axis="Z", n_slices=None, begin=None, end=None, dt=None,
-                      center=False, symmetrize=False, group=None,
+                      stride=1, center=False, symmetrize=False, group=None,
                       center_group=None, ndx_file=None, classical=False,
                       sachs=False, correct=False, efield=None,
                       xvg_format="xmgrace"):
@@ -723,7 +826,7 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
     if not hasattr(u.atoms, "charges"):
         raise RuntimeError(
             "No charges found in the topology file. "
-            "Ensure you are using a .tpr file that contains charge information."
+            "Ensure you are using a .tpr or .psf file that contains charge information."
         )
 
     # --- Group selection ---
@@ -757,8 +860,12 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
             center_atoms = u.select_atoms(center_group)
 
     print(f"Selected {len(atoms)} atoms for analysis.")
+    if len(atoms) == 0:
+        raise RuntimeError(f"Atom selection '{group}' matched 0 atoms.")
     if center or symmetrize:
         print(f"Centering group: {len(center_atoms)} atoms.")
+        if len(center_atoms) == 0:
+            raise RuntimeError(f"Centering selection '{center_group}' matched 0 atoms.")
 
     charges = atoms.charges  # in elementary charge units
 
@@ -773,7 +880,7 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
     else:
         print(f"Using {n_slices} slices.")
 
-    method = "classical" if classical else "Fourier"
+    method = "classical" if classical else "Fourier + CIC binning"
     if classical and sachs:
         method += " + Sachs correction"
     if classical and correct:
@@ -787,7 +894,7 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
     water_atoms = None
     if efield is not None:
         for water_sel in ["resname SOL", "resname TIP3", "resname HOH",
-                          "resname WAT", "resname SPC"]:
+                          "resname WAT", "resname SPC", "resname SWM4"]:
             try:
                 sel = u.select_atoms(water_sel)
                 if len(sel) > 0:
@@ -801,17 +908,17 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
             print("Warning: could not detect water atoms for bulk region "
                   "identification. Voltage estimation from slope will be skipped.")
 
-    # Accumulate charge density histogram over frames
+    # Accumulate charge density over frames (in e/nm^3)
     charge_density_sum = np.zeros(n_slices, dtype=np.float64)
     water_density_sum = np.zeros(n_slices, dtype=np.float64) if water_atoms is not None else None
     n_frames = 0
     box_length_sum = 0.0
-    box_area_sum = 0.0
-
-    cross_axes = [i for i in range(3) if i != ax_idx]
+    stride = max(1, int(stride))
+    use_cic = not classical
+    t_start = time.time()
 
     print("Processing trajectory...")
-    for ts in u.trajectory:
+    for ts in u.trajectory[::stride]:
         t = ts.time
         if begin is not None and t < begin:
             continue
@@ -823,27 +930,27 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
 
         box = ts.dimensions[:3]
         box_length = box[ax_idx]
-        box_area = box[cross_axes[0]] * box[cross_axes[1]]
 
         positions = atoms.positions[:, ax_idx]
 
         if center:
-            com = center_atoms.center_of_mass()[ax_idx]
+            com = _circular_com_1d(center_atoms, ax_idx, box_length)
             positions = positions - com + box_length / 2.0
 
         positions = positions % box_length
 
         slice_width = box_length / n_slices
-        slice_indices = np.floor(positions / slice_width).astype(int)
-        slice_indices = np.clip(slice_indices, 0, n_slices - 1)
+        # Exact triclinic slice volume in nm^3 (handles orthorhombic & hexagonal boxes)
+        slice_vol_nm3 = _triclinic_box_volume_A3(ts.dimensions) * 1e-3 / n_slices
 
-        frame_charge = np.zeros(n_slices, dtype=np.float64)
-        np.add.at(frame_charge, slice_indices, charges)
-
-        slice_volume = slice_width * box_area
-        frame_charge_density = frame_charge / slice_volume
-
-        charge_density_sum += frame_charge_density
+        if use_cic:
+            i0, i1, w0, w1 = _cic_1d_prep(positions, box_length, n_slices)
+            charge_density_sum += _cic_1d_bin(i0, i1, w0, w1, charges, n_slices) / slice_vol_nm3
+        else:
+            slice_indices = np.clip(np.floor(positions / slice_width).astype(int), 0, n_slices - 1)
+            charge_density_sum += np.bincount(
+                slice_indices, weights=charges, minlength=n_slices
+            ) / slice_vol_nm3
 
         # Track water density for bulk region detection
         if water_atoms is not None:
@@ -851,27 +958,22 @@ def compute_potential(tpr_file, traj_file, output_potential="potential.xvg",
             if center:
                 water_pos = water_pos - com + box_length / 2.0
             water_pos = water_pos % box_length
-            water_slice_idx = np.floor(water_pos / slice_width).astype(int)
-            water_slice_idx = np.clip(water_slice_idx, 0, n_slices - 1)
-            water_count = np.zeros(n_slices, dtype=np.float64)
-            np.add.at(water_count, water_slice_idx, 1.0)
-            water_density_sum += water_count / slice_volume
+            water_slice_idx = np.clip(np.floor(water_pos / slice_width).astype(int), 0, n_slices - 1)
+            water_density_sum += np.bincount(water_slice_idx, minlength=n_slices) / slice_vol_nm3
 
         box_length_sum += box_length
-        box_area_sum += box_area
         n_frames += 1
 
     if n_frames == 0:
-        raise RuntimeError("No frames were processed. Check -b/-e/-dt options.")
+        raise RuntimeError("No frames were processed. Check -b/-e/-dt/-stride options.")
 
-    print(f"Processed {n_frames} frames.")
+    print(f"Processed {n_frames} frames in {time.time() - t_start:.2f} s.")
 
-    charge_density = charge_density_sum / n_frames
+    charge_density_e_nm3 = charge_density_sum / n_frames
+    charge_density_SI = charge_density_e_nm3 * CHARGE_DENSITY_TO_SI
+
     avg_box_length = box_length_sum / n_frames
     avg_box_length_nm = avg_box_length / 10.0
-
-    charge_density_e_nm3 = charge_density * 1e3
-    charge_density_SI = charge_density_e_nm3 * CHARGE_DENSITY_TO_SI
 
     slice_width_nm = avg_box_length_nm / n_slices
     slice_width_m = slice_width_nm * NM_TO_M
@@ -1032,9 +1134,9 @@ Examples:
 
     # Input files
     parser.add_argument("-s", dest="tpr", required=True,
-                        help="Input topology file (.tpr)")
+                        help="Input topology file (.tpr or .psf with charges)")
     parser.add_argument("-f", dest="traj", required=True,
-                        help="Input trajectory file (.xtc, .trr, .gro, ...)")
+                        help="Input trajectory file (.xtc, .trr, .dcd, .gro, ...)")
     parser.add_argument("-n", dest="ndx", default=None,
                         help="GROMACS index file (.ndx) for group selection. "
                              "When provided, groups are chosen interactively "
@@ -1054,18 +1156,21 @@ Examples:
     # Analysis options
     parser.add_argument("-d", dest="axis", default="Z", choices=["X", "Y", "Z"],
                         help="Axis along which to compute the potential (default: Z)")
-    parser.add_argument("-sl", dest="n_slices", type=int, default=None,
-                        help="Number of slices (default: auto-estimated)")
+    parser.add_argument("-sl", dest="n_slices", nargs="+", type=int, default=None,
+                        help="Number of slices (1 integer for 1D or square 2D; "
+                             "2 integers N1 N2 allowed with -2Dmap; default: auto)")
     parser.add_argument("-b", dest="begin", type=float, default=None,
                         help="First frame time to read (ps)")
     parser.add_argument("-e", dest="end", type=float, default=None,
                         help="Last frame time to read (ps)")
     parser.add_argument("-dt", dest="dt", type=float, default=None,
                         help="Only use frames at multiples of dt (ps)")
+    parser.add_argument("-stride", dest="stride", type=int, default=1,
+                        help="Read every N-th trajectory frame (default: 1)")
 
     # Centering and symmetrization
     parser.add_argument("-center", action="store_true",
-                        help="Center coordinates w.r.t. center of mass of "
+                        help="Center coordinates w.r.t. periodic center of mass of "
                              "center-group each frame")
     parser.add_argument("-symm", action="store_true",
                         help="Symmetrize profiles around center (implies -center)")
@@ -1138,6 +1243,16 @@ Examples:
     if args.efield_2d is not None and args.map2d is None:
         print("Note: -2Defield requires -2Dmap. Ignoring -2Defield.")
 
+    n_slices_1d = None
+    if args.n_slices is not None:
+        if args.map2d is None:
+            if len(args.n_slices) != 1:
+                parser.error("-sl takes a single integer in 1D mode (2 integers are only for -2Dmap).")
+            n_slices_1d = args.n_slices[0]
+        else:
+            if len(args.n_slices) not in (1, 2):
+                parser.error("-sl takes 1 or 2 integers in -2Dmap mode.")
+
     if args.map2d is not None:
         compute_potential_2d(
             tpr_file=args.tpr,
@@ -1150,6 +1265,7 @@ Examples:
             begin=args.begin,
             end=args.end,
             dt=args.dt,
+            stride=args.stride,
             center=args.center,
             group=args.group,
             center_group=args.center_group,
@@ -1167,10 +1283,11 @@ Examples:
         output_field=args.output_field,
         output_total=args.output_total,
         axis=args.axis,
-        n_slices=args.n_slices,
+        n_slices=n_slices_1d,
         begin=args.begin,
         end=args.end,
         dt=args.dt,
+        stride=args.stride,
         center=args.center,
         symmetrize=args.symm,
         group=args.group,

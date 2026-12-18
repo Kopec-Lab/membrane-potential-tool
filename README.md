@@ -4,7 +4,7 @@
 
 A Python reimplementation of GROMACS `gmx potential` using MDAnalysis. Calculates the electrostatic potential along a simulation box axis by dividing the system into slices, computing the charge density, and solving the Poisson equation.
 
-By default, uses **Fourier-space integration**, which naturally respects periodic boundary conditions and eliminates the slice-count-dependent artifacts that plague the classical real-space double integration used by `gmx potential`.
+By default, uses **Fourier-space integration with Cloud-In-Cell (CIC) dipole-conserving binning**, which naturally respects periodic boundary conditions and eliminates both the boundary-splitting and sub-bin dipole-shift slice-count artifacts that plague classical nearest-bin double integration (`gmx potential`), especially on coarse 2D grids and centered asymmetric membrane proteins.
 
 Based on the methodology described in:
 > Gurtovenko & Vattulainen, *J. Chem. Phys.* **130**, 215107 (2009) — [doi:10.1063/1.3148885](https://doi.org/10.1063/1.3148885)
@@ -41,8 +41,8 @@ This reads charges from `topol.tpr`, processes every frame of `traj.xtc`, slices
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-s` | *(required)* | GROMACS `.tpr` file (provides atomic charges) |
-| `-f` | *(required)* | Trajectory file (`.xtc`, `.trr`, `.gro`, `.pdb`, ...) |
+| `-s` | *(required)* | Topology file with atomic charges: GROMACS `.tpr` or CHARMM/Drude `.psf` |
+| `-f` | *(required)* | Trajectory file (`.xtc`, `.trr`, `.dcd`, `.gro`, `.pdb`, ...) |
 | `-o` | `potential.xvg` | Output electrostatic potential (reaction potential from charges) |
 | `-oc` | `charge.xvg` | Output charge density |
 | `-of` | `field.xvg` | Output electric field |
@@ -53,16 +53,17 @@ This reads charges from `topol.tpr`, processes every frame of `traj.xtc`, slices
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-d` | `Z` | Axis to slice along (`X`, `Y`, or `Z`) |
-| `-sl` | auto | Number of slices (see [Choosing the number of slices](#choosing-the-number-of-slices)) |
+| `-sl` | auto | Number of slices (`N` for 1D or square 2D; `N1 N2` allowed with `-2Dmap` for non-square boxes; see [Choosing the number of slices](#choosing-the-number-of-slices)) |
 | `-b` | -- | First frame time to read (ps) |
 | `-e` | -- | Last frame time to read (ps) |
 | `-dt` | -- | Only use frames at multiples of this interval (ps) |
+| `-stride` | `1` | Process every `N`-th trajectory frame (useful for `.dcd` trajectories or quick previews) |
 
 ### Centering and symmetrization
 
 | Flag | Description |
 |------|-------------|
-| `-center` | Center coordinates each frame w.r.t. center of mass of the centering group. Eliminates artifacts from bilayer drift along the box axis. |
+| `-center` | Center coordinates each frame w.r.t. the periodic (circular) center of mass of the centering group. Eliminates artifacts from bilayer drift across periodic box boundaries. *(Tip: for thin single-bilayer boxes, center on the whole lipid residue rather than headgroup P atoms alone.)* |
 | `-symm` | Symmetrize profiles around the box center. Implies `-center`. Useful for symmetric bilayers to improve statistics. |
 | `-group` | MDAnalysis atom selection string for atoms to include in the calculation (default: `"all"`). |
 | `-center-group` | MDAnalysis atom selection string for the centering group (default: same as `-group`). |
@@ -82,7 +83,7 @@ This reads charges from `topol.tpr`, processes every frame of `traj.xtc`, slices
 | `-2Dmap` | -- | Compute a 2D potential map on the given plane. Takes a two-letter plane specification: `XZ`, `XY`, or `YZ`. Charges are averaged over the third axis and the 2D Poisson equation is solved in Fourier space. Output: `potential_2d.dat` and `charge_2d.dat`. |
 | `-2Defield` | -- | Applied electric field for 2D maps: three components `Ex Ey Ez` in V/nm (from GROMACS `electric-field-x/y/z` mdp parameters). The in-plane field components are added as a linear ramp to produce the total potential (`potential_total_2d.dat`). Requires `-2Dmap`. |
 
-When `-2Dmap` is used, the tool switches to 2D mode. The `-sl` flag sets the number of bins per axis (same for both). If not specified, the grid size is auto-estimated (more conservatively than 1D, typically 20-500 bins per axis, since each bin receives fewer atoms). The `-center` flag centers along both in-plane axes. The output uses a gnuplot-compatible 3-column format (axis1, axis2, value) with blank lines between rows.
+When `-2Dmap` is used, the tool switches to 2D mode. The `-sl` flag sets either a square grid (`-sl N`) or a rectangular grid (`-sl N1 N2`, useful for elongated double-membrane CompEL boxes). If not specified, the grid size is auto-estimated (more conservatively than 1D, typically 20-500 bins per axis, since each bin receives fewer atoms). The `-center` flag centers along both in-plane axes using periodic circular COM. Both 1D and 2D Fourier modes use exact triclinic/hexagonal slice volumes and Cloud-In-Cell (CIC) linear charge assignment, conserving exact dipole moments at any grid resolution. The output uses a gnuplot-compatible 3-column format (axis1, axis2, value) with blank lines between rows.
 
 When `-2Defield Ex Ey Ez` is provided, the tool computes the total potential by adding the linear ramp from the in-plane field components: Phi_total(x1, x2) = Phi_reaction(x1, x2) - E1 * x1 - E2 * x2, where E1 and E2 are the field components along the two in-plane axes. The field component along the averaging axis does not appear in the 2D map (the tool prints a note if it is nonzero). The applied voltages along each in-plane axis are reported as V = E * L.
 
@@ -192,7 +193,7 @@ If `-sl` is not specified, the tool auto-estimates a value based on the box leng
 - **Too many slices** (e.g., >1000): Each slice contains very few atoms per frame, leading to noisy charge density.
 - **Good range**: 200-500 slices for a typical ~10 nm box (slice width ~0.02-0.05 nm). More frames help compensate for finer slicing.
 
-With the **Fourier method** (default), the result is stable across slice counts. With `-classical`, the result can vary dramatically with the number of slices, see a full discussion [here](https://www.kopec-lab.com/blog/2026/membrane-potential-gmx/)
+With the **Fourier + CIC method** (default), the result is invariant across slice counts (both total charge and dipole moment are conserved exactly at any bin width, even on coarse 2D grids). With `-classical` (which retains nearest-bin histogramming to reproduce `gmx potential`), the result can vary dramatically with the number of slices; see a full discussion [here](https://www.kopec-lab.com/blog/2026/membrane-potential-gmx/).
 
 ---
 
