@@ -2,18 +2,21 @@
 
 ![2D reaction potential around a gramicidin channel in a POPC membrane](assets/ga-reaction-pot.png)
 
-A Python reimplementation of GROMACS `gmx potential` using MDAnalysis. Calculates the electrostatic potential along a simulation box axis by dividing the system into slices, computing the charge density, and solving the Poisson equation.
+A Python reimplementation of GROMACS `gmx potential` using MDAnalysis, extended with **exact polarizable AMOEBA multipole** support (monopole + permanent dipole + induced dipole + traceless quadrupole) via OpenMM. Calculates 1D and 2D electrostatic potentials from GROMACS (`.tpr`), CHARMM/Drude (`.psf`), and OpenMM AMOEBA (`.pdb`/`.cif` + XML) trajectories through a unified Fourier-space Poisson solver.
 
-By default, uses **Fourier-space integration**, which naturally respects periodic boundary conditions and eliminates the slice-count-dependent artifacts that plague the classical real-space double integration used by `gmx potential`.
+By default, uses **Fourier-space integration with Cloud-In-Cell (CIC) dipole-conserving binning**, which naturally respects periodic boundary conditions and eliminates both the boundary-splitting and sub-bin dipole-shift slice-count artifacts that affect classical nearest-bin double integration (`gmx potential`), especially on coarse 2D grids and centered asymmetric proteins.
 
 Based on the methodology described in:
 > Gurtovenko & Vattulainen, *J. Chem. Phys.* **130**, 215107 (2009) — [doi:10.1063/1.3148885](https://doi.org/10.1063/1.3148885)
+
+For the full mathematical derivation of AMOEBA multipole potentials, OpenMM conventions, and real bilayer/CompEL benchmarks, see **[AMOEBA_THEORY.md](AMOEBA_THEORY.md)**.
 
 ## Requirements
 
 - Python 3.8+
 - NumPy
 - MDAnalysis (`pip install MDAnalysis`)
+- **Optional (AMOEBA mode only):** OpenMM (`conda install -c conda-forge openmm`) — a **CUDA or OpenCL GPU is strongly recommended** for fast AMOEBA PME polarization postprocessing. Standard GROMACS / CHARMM / Drude runs never import OpenMM.
 
 Install dependencies:
 
@@ -41,22 +44,24 @@ This reads charges from `topol.tpr`, processes every frame of `traj.xtc`, slices
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-s` | *(required)* | GROMACS `.tpr` file (provides atomic charges) |
-| `-f` | *(required)* | Trajectory file (`.xtc`, `.trr`, `.gro`, `.pdb`, ...) |
-| `-o` | `potential.xvg` | Output electrostatic potential (reaction potential from charges) |
-| `-oc` | `charge.xvg` | Output charge density |
+| `-s` | *(required)* | Topology/structure file: GROMACS `.tpr`, CHARMM/Drude `.psf`, or `.pdb`/`.cif` (for AMOEBA mode) |
+| `-f` | *(required)* | Trajectory file (`.xtc`, `.trr`, `.dcd`, `.gro`, `.pdb`, ...) |
+| `-o` | `potential.xvg` | Output electrostatic potential (total reaction potential from charges / AMOEBA multipoles) |
+| `-oc` | `charge.xvg` | Output charge density (monopole charge density in AMOEBA mode) |
 | `-of` | `field.xvg` | Output electric field |
 | `-ot` | `potential_total.xvg` | Output total potential including applied field ramp (requires `-efield`) |
+| `-od` | `potential_components.xvg` (1D AMOEBA) | AMOEBA multipole decomposition (`Total`, `Monopole`, `Permanent dipole`, `Induced dipole`, `Quadrupole`); in `-2Dmap` mode writes `<stem>_{monopole,perm_dipole,ind_dipole,quadrupole}.dat` |
 
 ### Analysis
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-d` | `Z` | Axis to slice along (`X`, `Y`, or `Z`) |
-| `-sl` | auto | Number of slices (see [Choosing the number of slices](#choosing-the-number-of-slices)) |
+| `-sl` | auto | Number of slices (`N` for 1D or square 2D; `N1 N2` allowed with `-2Dmap` for non-square boxes; see [Choosing the number of slices](#choosing-the-number-of-slices)) |
 | `-b` | -- | First frame time to read (ps) |
 | `-e` | -- | Last frame time to read (ps) |
 | `-dt` | -- | Only use frames at multiples of this interval (ps) |
+| `-stride` | `1` | Process every `N`-th trajectory frame (useful for `.dcd` trajectories or quick previews) |
 
 ### Centering and symmetrization
 
@@ -93,6 +98,24 @@ The 1D-specific flags (`-classical`, `-sachs`, `-correct`, `-symm`, `-efield`, `
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-efield` | -- | Applied external electric field in V/nm (from GROMACS `electric-field-z` mdp parameter). Computes total potential (reaction + linear ramp), automatically detects bulk water regions, and reports the applied voltage V = E * L_z along with a slope-based voltage estimate. |
+
+### AMOEBA polarizable multipole options (requires OpenMM; GPU strongly recommended)
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-amoeba-ff` | -- | Enable AMOEBA mode from OpenMM force field XML file(s) (e.g., `amoeba2018.xml lipid.xml`). Use `.pdb` or `.cif` for `-s`. |
+| `-amoeba-bonds` | -- | Optional custom OpenMM residue bond-definition XML file(s) (used with `-amoeba-ff`). |
+| `-amoeba-system` | -- | Alternative to `-amoeba-ff`: load a serialized OpenMM `System` XML directly (preserves exact polarization/PME/custom parameters). |
+| `-amoeba-polarization` | `mutual` | Polarization solver with `-amoeba-ff`: `mutual` (full SCF), `extrapolated` (OPT-3, faster), or `direct`. |
+| `-amoeba-cutoff` | `0.8` | Direct-space PME cutoff in nm (used with `-amoeba-ff`). |
+| `-amoeba-ewald-tol` | `5e-4` | PME Ewald error tolerance (used with `-amoeba-ff`). |
+| `-amoeba-mutual-eps` | `1e-5` | SCF convergence tolerance for `mutual` polarization. |
+| `-no-quadrupole` | off | Exclude local atomic traceless quadrupole potential $\Phi_{\text{quad}}$ (included by default). |
+| `-no-induced` | off | Skip induced dipoles (fast CPU-only NumPy preview of monopole + permanent dipole + quadrupole; warns that induced dipoles are omitted). |
+| `-platform` | `auto` | OpenMM platform: `auto` (`CUDA` → `OpenCL` → `CPU`), `CUDA`, `OpenCL`, `CPU`, or `Reference`. Emits a GPU recommendation warning + per-frame ETA if running on CPU. |
+| `-require-gpu` | off | Fail immediately if no `CUDA` or `OpenCL` GPU platform is available. |
+
+Both 1D and 2D (`-2Dmap`) modes compute the exact four-component AMOEBA potential ($\Phi_{\text{tot}} = \Phi_{\text{mono}} + \Phi_{\text{perm}} + \Phi_{\text{ind}} + \Phi_{\text{quad}}$) through the same Fourier Poisson engine used for non-AMOEBA trajectories. When `-group` selects a subset of atoms, OpenMM still evaluates self-consistent induced dipoles in the full periodic system before histogramming the selected group. See **[AMOEBA_THEORY.md](AMOEBA_THEORY.md)** for full derivations and conventions.
 
 ### Output format
 
@@ -177,6 +200,28 @@ python potential.py -s topol.tpr -f traj.xtc -center -efield E_z
 ```
 
 This computes the reaction potential from charges (periodic), adds the linear ramp from the applied field to produce the total potential (`potential_total.xvg`), detects bulk water regions, and reports the applied voltage and slope-based estimate.
+
+### AMOEBA 1D bilayer potential with component decomposition (GPU recommended)
+
+```bash
+python potential.py -s pope128.pdb -f traj.dcd \
+    -amoeba-ff amoeba2018_water03.xml pope_amoeba.xml \
+    -amoeba-bonds pope_bonds.xml \
+    -center -symm -center-group "resname POPE" \
+    -sl 200 -stride 2 \
+    -o potential_amoeba.xvg -od potential_amoeba_components.xvg
+```
+
+### AMOEBA CompEL or 2D channel potential map from serialized OpenMM System XML
+
+```bash
+python potential.py -s system_double.cif -f traj_compel.dcd \
+    -amoeba-system system.xml \
+    -2Dmap XZ -center -center-group "protein" -sl 100 -stride 5 \
+    -od amoeba_2d
+```
+
+This writes `potential_2d.dat` (total AMOEBA 2D potential), `charge_2d.dat`, plus individual component maps `amoeba_2d_{monopole,perm_dipole,ind_dipole,quadrupole}.dat`.
 
 ### Plain output without xmgrace headers
 
